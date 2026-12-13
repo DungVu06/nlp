@@ -1,4 +1,3 @@
-
 import torch
 import torch.nn.functional as F
 
@@ -55,4 +54,7 @@ class LlamaEmbeddingClassifier(torch.nn.Module):
 		3) Take the log-softmax of the logits and return log-probabilities over all classes.
 		'''
 		# todo
-		raise NotImplementedError
+		_, hidden_states = self.llama(input_ids)
+		pooled_output = hidden_states[:, -1, :]
+		logits = self.classifier_head(self.dropout(pooled_output))
+		return F.log_softmax(logits, dim=-1)
