@@ -1,3 +1,4 @@
+import os
 import torch
 import torch.nn.functional as F
 
@@ -42,7 +43,19 @@ class LlamaEmbeddingClassifier(torch.nn.Module):
 				param.requires_grad = True
 
 		self.dropout = torch.nn.Dropout(config.hidden_dropout_prob)
-		self.classifier_head = torch.nn.Linear(self.llama.config.dim, self.num_labels)
+		self.advanced = getattr(config, 'advanced', os.environ.get('MINLLAMA_ADVANCED', '0') == '1')
+		config.advanced = self.advanced
+		dim = self.llama.config.dim
+		if self.advanced:
+			self.pad_id = Tokenizer().pad_id
+			self.classifier_head = torch.nn.Sequential(
+				torch.nn.Linear(3 * dim, dim),
+				torch.nn.GELU(),
+				torch.nn.Dropout(config.hidden_dropout_prob),
+				torch.nn.Linear(dim, self.num_labels),
+			)
+		else:
+			self.classifier_head = torch.nn.Linear(dim, self.num_labels)
 
 	def forward(self, input_ids):
 		'''
@@ -54,7 +67,19 @@ class LlamaEmbeddingClassifier(torch.nn.Module):
 		3) Take the log-softmax of the logits and return log-probabilities over all classes.
 		'''
 		# todo
-		_, hidden_states = self.llama(input_ids)
-		pooled_output = hidden_states[:, -1, :]
+		if self.advanced:
+			mask = input_ids.ne(self.pad_id)
+			_, hidden_states = self.llama(input_ids, attention_mask=mask)
+			positions = torch.arange(input_ids.size(1), device=input_ids.device)
+			last_positions = positions.expand_as(input_ids).masked_fill(~mask, -1).amax(dim=1)
+			batch = torch.arange(input_ids.size(0), device=input_ids.device)
+			last_hidden = hidden_states[batch, last_positions.clamp_min(0)]
+			weights = mask.unsqueeze(-1).to(hidden_states.dtype)
+			mean_hidden = (hidden_states * weights).sum(dim=1) / weights.sum(dim=1).clamp_min(1)
+			max_hidden = hidden_states.masked_fill(~mask.unsqueeze(-1), float('-inf')).amax(dim=1)
+			pooled_output = torch.cat((last_hidden, mean_hidden, max_hidden), dim=-1)
+		else:
+			_, hidden_states = self.llama(input_ids)
+			pooled_output = hidden_states[:, -1, :]
 		logits = self.classifier_head(self.dropout(pooled_output))
 		return F.log_softmax(logits, dim=-1)

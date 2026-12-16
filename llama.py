@@ -82,7 +82,8 @@ class Attention(nn.Module):
     def compute_query_key_value_scores(self,
                                        query: torch.Tensor,
                                        key: torch.Tensor,
-                                       value: torch.Tensor) -> torch.Tensor:
+                                       value: torch.Tensor,
+                                       attention_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
         '''
         Jointly compute Scaled Dot Product Attention (see Section 3.2.1 in
         https://arxiv.org/abs/1706.03762 for details). The query, key, and
@@ -95,12 +96,15 @@ class Attention(nn.Module):
         '''
         # todo
         scores = torch.matmul(query, key.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        if attention_mask is not None:
+            scores = scores.masked_fill(~attention_mask[:, None, None, :].bool(), float('-inf'))
         weights = F.softmax(scores.float(), dim=-1).type_as(query)
         return torch.matmul(self.attn_dropout(weights), value)
 
     def forward(
         self,
-        x: torch.Tensor
+        x: torch.Tensor,
+        attention_mask: Optional[torch.Tensor] = None
     ):
         '''
         Llama2 uses Grouped-Query Attention. The details of GQA are actually
@@ -133,7 +137,7 @@ class Attention(nn.Module):
         query = query.transpose(1, 2)  # (bs, n_local_heads, seqlen, head_dim)
         key = key.transpose(1, 2)
         value = value.transpose(1, 2)
-        output = self.compute_query_key_value_scores(query, key, value)
+        output = self.compute_query_key_value_scores(query, key, value, attention_mask)
 
         # restore time as batch dimension and concat heads
         output = output.transpose(1, 2).contiguous().view(batch_size, seqlen, -1)
@@ -183,7 +187,7 @@ class LlamaLayer(nn.Module):
         self.attention_norm = RMSNorm(config.dim, eps=config.layer_norm_eps)
         self.ffn_norm = RMSNorm(config.dim, eps=config.layer_norm_eps)
 
-    def forward(self, x):
+    def forward(self, x, attention_mask=None):
         '''
         This is the forward pass of the basic transformer building block. This is a
         modernized version of the block shown on the left of Figure 1 on
@@ -199,7 +203,7 @@ class LlamaLayer(nn.Module):
            output of the feed-forward network
         '''
         # todo
-        h = x + self.attention(self.attention_norm(x))
+        h = x + self.attention(self.attention_norm(x), attention_mask)
         return h + self.feed_forward(self.ffn_norm(h))
 
 class Llama(LlamaPreTrainedModel):
@@ -241,13 +245,14 @@ class Llama(LlamaPreTrainedModel):
         elif isinstance(module, nn.Embedding):
             torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
 
-    def forward(self, tokens: torch.Tensor, targets: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def forward(self, tokens: torch.Tensor, targets: Optional[torch.Tensor] = None,
+                attention_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
         _batch_size, seqlen = tokens.shape
         h = self.tok_embeddings(tokens)
         h = self.dropout(h)
 
         for layer in self.layers:
-            h = layer(h)
+            h = layer(h, attention_mask)
         h = self.norm(h)
 
         if targets is not None:
